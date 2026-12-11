@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useStore } from "../lib/store";
 import { supabase } from "../lib/supabase";
-import { canDecide, draftLine, isMoneyOut, standingDrafts, type BankDraft } from "../lib/bankDrafts";
+import { canDecide, draftLine, isConfirmable, isMoneyOut, standingDrafts, type BankDraft } from "../lib/bankDrafts";
 
 const CATEGORIES = ["supplies", "postage", "advertising", "other"] as const;
 
@@ -9,7 +9,7 @@ const CATEGORIES = ["supplies", "postage", "advertising", "other"] as const;
 // Jen ruled Judah confirms every entry, and migration 023 refuses anyone
 // but the set's named confirmer even if this screen is bypassed.
 export default function BankDrafts() {
-  const { ownerId, userId, remote, sets } = useStore();
+  const { ownerId, userId, remote, sets, reload } = useStore();
   const [drafts, setDrafts] = useState<BankDraft[]>([]);
   const [category, setCategory] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<string | null>(null);
@@ -38,14 +38,19 @@ export default function BankDrafts() {
     const { error } = act === "confirm"
       ? await supabase.rpc("bank_draft_confirm", { p_id: d.id, p_category: category[d.id] ?? "other" })
       : await supabase.rpc("bank_draft_reject", { p_id: d.id });
-    setBusy(null);
-    if (error) { setMsg(error.message); return; }
+    if (error) { setBusy(null); setMsg(error.message); return; }
     setMsg(act === "reject"
       ? "Rejected. It never touches the books."
       : isMoneyOut(d)
         ? "Confirmed. One expense went into the books."
         : "Confirmed as seen. Money in stays out of the totals, because the sale is already booked.");
+    // Books and its downloaded CSV read the shared store's cached expenses,
+    // and walking over there does not refetch them. Refresh that store after
+    // a confirm, not just this draft list, or the new expense is missing
+    // from the totals Judah sees and exports.
+    if (act === "confirm") await reload();
     await load();
+    setBusy(null);
   }
 
   if (!remote || !userId) {
@@ -66,7 +71,13 @@ export default function BankDrafts() {
       {standing.map((d) => (
         <div key={d.id} className="rounded-2xl bg-slate-800 border border-slate-700 p-4 mb-3">
           <p className="text-white font-semibold">{draftLine(d)}</p>
-          {isMoneyOut(d) && mine && (
+          {d.pending && (
+            <p className="text-slate-400 text-sm mt-1">
+              Waiting for the bank to post it. The amount and date can still change, so it cannot go into the books yet.
+              {mine && " If it is not TCG at all, rejecting it now rejects the whole movement, posted face included."}
+            </p>
+          )}
+          {isMoneyOut(d) && mine && isConfirmable(d) && (
             <select
               className="mt-2 w-full rounded-xl bg-slate-900 border border-slate-600 px-3 py-2 text-white"
               value={category[d.id] ?? "other"}
@@ -78,10 +89,12 @@ export default function BankDrafts() {
           )}
           {mine && (
             <div className="flex gap-2 mt-3">
-              <button disabled={busy === d.id} onClick={() => void decide(d, "confirm")}
-                className="flex-1 rounded-xl bg-emerald-500 text-white font-bold py-3 disabled:opacity-40">
-                {isMoneyOut(d) ? "Confirm into books" : "Confirm, already booked"}
-              </button>
+              {isConfirmable(d) && (
+                <button disabled={busy === d.id} onClick={() => void decide(d, "confirm")}
+                  className="flex-1 rounded-xl bg-emerald-500 text-white font-bold py-3 disabled:opacity-40">
+                  {isMoneyOut(d) ? "Confirm into books" : "Confirm, already booked"}
+                </button>
+              )}
               <button disabled={busy === d.id} onClick={() => void decide(d, "reject")}
                 className="flex-1 rounded-xl bg-slate-700 text-white font-bold py-3 disabled:opacity-40">
                 Not TCG, reject

@@ -75,7 +75,9 @@ create trigger bank_feed_confirmer_guard
 
 -- Ingest one feed row as a draft. Idempotent: re-pulling the same movement
 -- refreshes a standing draft (pending face becoming posted included) and
--- never touches a draft Judah already confirmed or rejected.
+-- never touches a draft Judah already confirmed or rejected. The posted
+-- face wins for good: a stale pending replay arriving after it cannot put
+-- the provisional amount and date back.
 create or replace function public.bank_draft_ingest(
   p_set uuid, p_transaction_id text, p_pending_transaction_id text,
   p_happened_on date, p_amount numeric, p_name text, p_pending boolean
@@ -99,6 +101,7 @@ begin
         pending = excluded.pending,
         updated_at = now()
     where public.bank_draft_entries.status = 'draft'
+      and not (public.bank_draft_entries.pending = false and excluded.pending)
   returning id into v_id;
   if v_id is null then
     select id into v_id from public.bank_draft_entries
@@ -122,6 +125,13 @@ begin
   if auth.uid() is distinct from v_confirmer then
     raise exception 'Only the named confirmer can decide feed drafts, one at a time.';
   end if;
+  -- Membership again, at decision time. The guard trigger only checks when
+  -- the confirmer column is assigned, and leaving a set or being removed
+  -- from one deletes the book_members row without clearing that column, so
+  -- without this a former member could still confirm drafts into expenses.
+  if not public.is_book_member(d.owner_id) then
+    raise exception 'The named confirmer is no longer a member of this set of books, so no draft can be decided.';
+  end if;
   if d.status <> 'draft' then
     raise exception 'That draft was already %.', d.status;
   end if;
@@ -131,12 +141,20 @@ end $$;
 -- Confirm ONE draft. Money out writes one real expenses row. Money in
 -- writes no books row and stays out of totals (sales are already booked;
 -- see the header). Returns the expenses row id, or null for money in.
+-- Pending never confirms, money in or out: its amount and date are
+-- provisional, and ingest refuses to touch a decided draft, so the posted
+-- face could never correct what the pending face booked. The draft simply
+-- waits; the next pull brings the posted face onto the same movement and
+-- Judah confirms the final values then.
 create or replace function public.bank_draft_confirm(p_id uuid, p_category text default 'other')
 returns uuid
 language plpgsql security definer set search_path = public as $$
 declare d public.bank_draft_entries; v_expense uuid;
 begin
   d := public.bank_draft_decider(p_id);
+  if d.pending then
+    raise exception 'That one is still pending at the bank. It can be confirmed once it posts, with its final amount and date.';
+  end if;
   if d.amount > 0 then
     if coalesce(p_category,'other') not in ('supplies','postage','advertising','other') then
       raise exception 'Pick supplies, postage, advertising, or other.';
@@ -154,6 +172,11 @@ begin
   return v_expense;
 end $$;
 
+-- Reject stays open while pending, on purpose and unlike confirm: not TCG
+-- is a decision about the movement itself, not about its provisional
+-- dollars, and it is the only exit for a hold that never posts. The posted
+-- face keys to the same movement, so it arrives already rejected and
+-- ingest leaves it alone. The screen says exactly that where Judah taps.
 create or replace function public.bank_draft_reject(p_id uuid) returns void
 language plpgsql security definer set search_path = public as $$
 declare d public.bank_draft_entries;

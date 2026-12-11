@@ -42,5 +42,36 @@ ok("re-pull never touches a decided draft", sql.includes("where public.bank_draf
 ok("no bulk confirm function", !/confirm_all|bulk/i.test(sql.replace(/--.*$/gm, "")));
 const view = readFileSync(join(root, "src/views/BankDrafts.tsx"), "utf8");
 ok("no confirm-all on the screen", !/confirm all/i.test(view));
+// Codex round 6295198374, defect first.
+// P1 4884956295: a pending face carries provisional amount and date, and
+// ingest never touches a decided draft, so confirming it would freeze the
+// pending values into the books for good. Confirm waits for the posted face.
+ok("pending draft is not confirmable", typeof m.isConfirmable === "function" && m.isConfirmable(draft({ pending: true })) === false);
+ok("posted draft is confirmable", typeof m.isConfirmable === "function" && m.isConfirmable(draft({ pending: false })) === true);
+ok("decided draft is not confirmable again", typeof m.isConfirmable === "function" && m.isConfirmable(draft({ status: "confirmed" })) === false && m.isConfirmable(draft({ status: "rejected" })) === false);
+const fnBody = (name, next) => sql.slice(sql.indexOf(name), next ? sql.indexOf(next) : undefined);
+const confirmSql = fnBody("function public.bank_draft_confirm", "function public.bank_draft_reject");
+ok("database refuses confirming a pending movement", /if d\.pending then[\s\S]*raise exception/.test(confirmSql));
+ok("pending refusal comes before any expenses row", confirmSql.indexOf("d.pending") > -1 && confirmSql.indexOf("d.pending") < confirmSql.indexOf("insert into public.expenses"));
+ok("stale pending replay cannot overwrite the posted face", sql.includes("not (public.bank_draft_entries.pending = false and excluded.pending)"));
+// Reject shape, plainly: rejecting is a decision about the movement itself
+// (not TCG), not about its provisional dollars, so it stays open while
+// pending. That is also the only exit for a hold that never posts. The
+// posted face keys to the same movement and stays rejected, and the screen
+// says so where Judah taps.
+const rejectSql = fnBody("function public.bank_draft_reject", "revoke execute");
+ok("reject stays open while pending, no pending refusal in it", !/d\.pending/.test(rejectSql));
+ok("screen says rejecting a pending row rejects the movement", view.includes("rejecting it now rejects the whole movement"));
+ok("screen offers no confirm on a pending row", view.includes("isConfirmable(d)") && view.includes("Waiting for the bank to post it"));
+// P1 4884956308: the confirmer column survives leaveSet and removeMember,
+// so membership is rechecked in the database at decision time, for confirm
+// and reject alike (both go through bank_draft_decider).
+const deciderSql = fnBody("function public.bank_draft_decider", "function public.bank_draft_confirm");
+ok("decider rechecks membership at decision time", deciderSql.includes("not public.is_book_member(d.owner_id)"));
+ok("membership recheck stands beside the confirmer check", deciderSql.indexOf("is_book_member(d.owner_id)") > deciderSql.indexOf("auth.uid() is distinct from v_confirmer"));
+// P2 4884956316: Books and its CSV read the shared store's cached expenses,
+// so a confirmed expense must refresh that store, not just the draft list.
+ok("confirm refreshes the shared expense store", /act === "confirm"[\s\S]*await reload\(\)/.test(view));
+ok("store reload is the one that refetches expenses", readFileSync(join(root, "src/lib/store.tsx"), "utf8").includes('supabase.from("expenses")'));
 if (fails) { console.error(`${fails} bank draft pins failed`); process.exit(1); }
 console.log("bank drafts: all pins pass");

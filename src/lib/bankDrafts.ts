@@ -58,6 +58,19 @@ export function dedupeMovements<T extends { plaid_transaction_id: string; pendin
   return [...byKey.values()];
 }
 
+/**
+ * Confirm waits for the posted face. A pending amount and date are
+ * provisional (a hold, a tip not yet added), and ingest never touches a
+ * decided draft, so confirming the pending face would freeze those
+ * provisional values into the books for good. Migration 023 refuses it in
+ * the database too. Rejecting is different: not TCG is a decision about
+ * the movement itself, so it stays open while pending, which is also the
+ * only exit for a hold that never posts.
+ */
+export function isConfirmable(d: Pick<BankDraft, "pending" | "status">): boolean {
+  return d.status === "draft" && !d.pending;
+}
+
 /** The screen half of Judah-only; migration 023 refuses everyone else too. */
 export function canDecide(userId: string | null, confirmerUserId: string | null | undefined): boolean {
   return !!userId && !!confirmerUserId && userId === confirmerUserId;
