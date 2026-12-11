@@ -126,6 +126,7 @@ export interface BookSet {
   name: string;
   owner_user_id: string | null;
   join_code: string;
+  feed_confirmer_user_id?: string | null;
   created_at?: string;
 }
 
